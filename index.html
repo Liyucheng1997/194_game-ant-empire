@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>蚂蚁帝国 · Ant Empire</title>
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <div id="game-root">
+    <canvas id="game"></canvas>
+
+    <!-- HUD -->
+    <div id="hud" class="hidden">
+      <div class="hud-top">
+        <div class="caste-badge">
+          <span id="caste-icon">🐜</span>
+          <div class="caste-text">
+            <div id="caste-name">保姆蚁</div>
+            <div id="caste-sub">Nurse Ant</div>
+          </div>
+        </div>
+
+        <div class="colony-stats">
+          <div class="stat" title="巢穴人口">
+            <span class="stat-ico">👥</span><span id="stat-pop">12</span>
+          </div>
+          <div class="stat" title="食物储备">
+            <span class="stat-ico">🌾</span><span id="stat-food">0</span>
+          </div>
+          <div class="stat" title="蚁后 / 巢穴健康">
+            <span class="stat-ico">👑</span><span id="stat-colony">100%</span>
+          </div>
+          <div class="stat" title="当前第几天">
+            <span class="stat-ico">🌗</span><span id="stat-day">第 1 天</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="hud-objective">
+        <div class="obj-label">当前任务</div>
+        <div class="obj-row">
+          <div id="obj-text">照料育婴室里的幼虫</div>
+          <div id="obj-progress" class="obj-progress">0 / 5</div>
+        </div>
+        <div class="obj-bar"><div id="obj-bar-fill"></div></div>
+      </div>
+
+      <div class="hud-bottom">
+        <div class="vitals">
+          <div class="vital">
+            <span class="vital-label">体力 HP</span>
+            <div class="vital-bar"><div id="hp-fill" class="vital-fill hp"></div></div>
+          </div>
+          <div class="vital">
+            <span class="vital-label">精力 ENERGY</span>
+            <div class="vital-bar"><div id="stam-fill" class="vital-fill stam"></div></div>
+          </div>
+        </div>
+        <div class="carry-slot">
+          <div class="carry-label">携带</div>
+          <div id="carry-icon" class="carry-icon">—</div>
+        </div>
+      </div>
+
+      <div class="hint" id="action-hint"></div>
+    </div>
+
+    <!-- Toast / promotion banner -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Start screen -->
+    <div id="start-screen" class="overlay">
+      <div class="overlay-card">
+        <div class="title-art">🐜</div>
+        <h1>蚂蚁帝国</h1>
+        <p class="subtitle">Ant Empire — 一只小工蚁的一生</p>
+        <p class="lore">
+          你是一只刚破蛹而出的工蚁。在蚂蚁的社会里，工蚁会随着年龄的增长而更换工种——
+          年轻时在巢内照料幼虫，成熟后外出觅食，最后成为保卫帝国的战士。
+          跟随本能，走完你的一生，见证帝国的兴盛。
+        </p>
+        <div class="controls-help">
+          <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / <kbd>↑</kbd><kbd>↓</kbd><kbd>←</kbd><kbd>→</kbd> 移动</div>
+          <div><kbd>空格</kbd> / <kbd>J</kbd> 互动 · 攻击</div>
+          <div><kbd>Shift</kbd> 冲刺（消耗精力）</div>
+        </div>
+        <button id="btn-start" class="btn-primary">进入蚁巢 · 开始</button>
+        <p class="tip">建议全屏游玩 · 支持键盘操作</p>
+      </div>
+    </div>
+
+    <!-- End screen -->
+    <div id="end-screen" class="overlay hidden">
+      <div class="overlay-card">
+        <div class="title-art" id="end-emoji">👑</div>
+        <h1 id="end-title">帝国永存</h1>
+        <p class="subtitle" id="end-sub"></p>
+        <div id="end-stats" class="end-stats"></div>
+        <button id="btn-restart" class="btn-primary">再活一世 · 重新开始</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- load order matters (classic scripts, no bundler needed) -->
+  <script src="js/core.js"></script>
+  <script src="js/world.js"></script>
+  <script src="js/entities.js"></script>
+  <script src="js/tasks.js"></script>
+  <script src="js/game.js"></script>
+</body>
+</html>
