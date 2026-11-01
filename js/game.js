@@ -1,461 +1,681 @@
 /* ==========================================================================
    蚂蚁帝国 · game.js
-   主控制器：画布 / 游戏循环 / 阶段状态机 / HUD / 相机 / 操作 / 渲染
+   游戏状态与核心循环：新游戏 / 导航场调度 / 实体管理 / 工具交互 / 渲染编排
    ========================================================================== */
 (function () {
-  const U = Ant.U;
+  const AE = window.AE, U = AE.U, T = AE.T, TL = AE.TL, ROOM = AE.ROOM;
+  const TAU = Math.PI * 2;
 
-  const G = {
-    phase: 'menu',            // menu | play | promote | end
-    time: 0,
-    stageIndex: 0,
-    stage: null,
-    progress: 0,
-    goal: 1,
-    kills: 0,
-    transitionT: 0,
-    nextIndex: 0,
-    colony: { pop: 12, food: 6, health: 100, day: 1 },
-    audio: Ant.Audio,
+  const G = AE.G = {
+    state: 'boot', speed: 1, paused: false, tool: 'select', brush: 1,
+    ants: [], enemies: [], brood: [], foods: [], aphids: [],
+    F: {}, flags: { forage: -1, rally: -1 }, counts: { hungry: 0, nectar: 0 },
+    env: { tod: 0.1, daylight: 1, dusk: 0, season: 'spring', rain: 0, time: 0 },
+    today: {}, uid: 0, time: 0, clock: 0, day: 1, warnT: {}, desigSet: new Set(),
   };
-  window.AntGame = G;
 
-  // ---- 画布 ----
+  /* ----------------------------- 画布 ----------------------------- */
   const canvas = document.getElementById('game');
   const ctx = canvas.getContext('2d');
-  let dpr = 1, viewW = 0, viewH = 0;
+  G.canvas = canvas;
+  let dpr = 1;
+  G.vw = 0; G.vh = 0;
   function resize() {
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    viewW = window.innerWidth; viewH = window.innerHeight;
-    canvas.width = Math.floor(viewW * dpr);
-    canvas.height = Math.floor(viewH * dpr);
-    // 自适应缩放：让蚂蚁保持醒目的大小（cam 尚未创建时跳过）
-    if (G.cam) G.cam.zoom = U.clamp(Math.min(viewW / 900, viewH / 560), 1.15, 1.9);
+    G.vw = window.innerWidth; G.vh = window.innerHeight;
+    canvas.width = Math.floor(G.vw * dpr); canvas.height = Math.floor(G.vh * dpr);
   }
   window.addEventListener('resize', resize);
   resize();
 
-  // ---- DOM 引用 ----
-  const dom = {
-    hud: document.getElementById('hud'),
-    casteIcon: document.getElementById('caste-icon'),
-    casteName: document.getElementById('caste-name'),
-    casteSub: document.getElementById('caste-sub'),
-    pop: document.getElementById('stat-pop'),
-    food: document.getElementById('stat-food'),
-    colony: document.getElementById('stat-colony'),
-    day: document.getElementById('stat-day'),
-    objText: document.getElementById('obj-text'),
-    objProg: document.getElementById('obj-progress'),
-    objBar: document.getElementById('obj-bar-fill'),
-    hp: document.getElementById('hp-fill'),
-    stam: document.getElementById('stam-fill'),
-    carry: document.getElementById('carry-icon'),
-    hint: document.getElementById('action-hint'),
-    toast: document.getElementById('toast'),
-    startScreen: document.getElementById('start-screen'),
-    endScreen: document.getElementById('end-screen'),
-    endEmoji: document.getElementById('end-emoji'),
-    endTitle: document.getElementById('end-title'),
-    endSub: document.getElementById('end-sub'),
-    endStats: document.getElementById('end-stats'),
+  /* ----------------------------- 新游戏 ----------------------------- */
+  G.newGame = function (opts = {}) {
+    const seed = opts.seed != null ? opts.seed >>> 0 : (Math.random() * 1e9) >>> 0;
+    G.seed = seed;
+    G.diff = AE.DIFFICULTY[opts.diff || 'normal'];
+    G.mods = AE.defaultMods();
+    G.cards = {}; G.cardLog = [];
+    G.stats = { dug: 0, gathered: 0, hatched: 0, kills: 0, lost: 0, raids: 0, rqueenDead: false };
+    G.uid = 0; G.time = 0; G.clock = AE.DAY_LEN * 0.06; G.day = 1;
+    G.ants = []; G.enemies = []; G.brood = []; G.foods = [];
+    G.flags = { forage: -1, rally: -1 };
+    G.desigSet = new Set();
+    G.raidActive = false; G.wonSurvival = false; G.spiderDeadDay = null; G.ended = false;
+    G.objIdx = 0; G.warnT = {}; G.foodT = 2; G.yearScale = 1; G.lastUpkeep = 0;
+    G.today = { rain: null };
+    const w = G.world = new AE.World(seed);
+    w.mounds = new Uint16Array(w.W);
+    G.ren = new AE.Renderer(w);
+    G.fx = new AE.FX();
+    G.cam = G.cam || new AE.Camera();
+    G.colony = new AE.Colony(G);
+    G.colony.recount();
+    G.F = {};
+    for (const k of ['queen', 'granary', 'nursery', 'barracks', 'dig', 'rock', 'dump', 'rally', 'food', 'larva', 'enemy']) G.F[k] = new AE.Field(w);
+    G.fieldMeta = {};
+    w.listeners = [() => { G.terrainChanged = true; }];
+    G.terrainChanged = true; G.roomsDirty = true; G.desigDirty = true;
+
+    // 蚁后、初始蚂蚁
+    G.queen = new AE.Queen(G, w.queenTile);
+    const s = w.surf[w.nestX];
+    const spots = [w.idx(36, s + 11), w.idx(40, s + 11), w.idx(35, s + 11), w.idx(41, s + 11), w.idx(37, s + 11), w.idx(48, s + 4), w.idx(24, s + 11), w.idx(39, s + 11)];
+    spots.forEach((i, k) => G.addAnt('worker', i));
+    G.addAnt('soldier', w.idx(42, s + 11));
+    G.addAnt('soldier', w.idx(34, s + 11));
+    // 初始幼虫
+    G.layEgg(w.idx(22, s + 11), 'worker'); G.brood[0].stage = 'larva';
+    G.layEgg(w.idx(24, s + 11), 'worker');
+    // 红蚁巢
+    G.rqueen = G.spawnEnemy('rqueen', w.rivalTile, {});
+    for (let k = 0; k < 5; k++) G.spawnEnemy('guard', w.rivalTile + U.randInt(-4, 4), { home: w.rivalTile });
+    // 蚜虫群（地表植物上）
+    G.aphids = [];
+    for (const x of [w.nestX - 14, w.nestX + 26, w.nestX + 58, w.rivalX - 30]) G.aphids.push({ x: x * T + 8, t: U.rand(2, 10) });
+    // 初始地表食物
+    for (let k = 0; k < 10; k++) AE.Director.spawnSurfaceFood(G);
+
+    G.cam.x = w.nestX * T; G.cam.y = (s + 4) * T; G.cam.zoom = G.cam.tz = 2.1;
+    AE.Director.env(G);
+    G.updateFields(true);
   };
 
-  // ---- 世界与实体 ----
-  G.world = new Ant.World();
-  G.cam = new Ant.Camera();
-  resize(); // cam 就绪后重新计算缩放
-  G.particles = new Ant.Particles();
-  G.pher = new Ant.Pheromone(G.world);
-  G.player = new Ant.Player(G.world.entrance.x, G.world.zones.nursery.cy);
-  G.queen = new Ant.Queen(G.world.zones.queen.cx, G.world.zones.queen.cy + 10);
-  G.npcs = [];
-  G.larvae = [];
-  G.foods = [];
-  G.enemies = [];
-  G.allies = [];
-  G.floaters = [];
-
-  function seedAmbient() {
-    G.npcs.length = 0;
-    const seed = [
-      ['nursery', 'worker', 3], ['granary', 'storer', 2], ['queen', 'worker', 2],
-      ['barracks', 'soldier', 2],
-    ];
-    for (const [key, caste, n] of seed) {
-      const z = G.world.zones[key]; if (!z) continue;
-      for (let i = 0; i < n; i++) G.npcs.push(new Ant.Npc(G.world, z.rect, caste));
-    }
-    // 主干道上的搬运工
-    for (let i = 0; i < 3; i++) {
-      G.npcs.push(new Ant.Npc(G.world, { x: 640, y: 850, w: 1320, h: 60 }, 'worker'));
-    }
-  }
-
-  /* --------------------------- 供 stage 使用的辅助 --------------------------- */
-  G.zone = (k) => G.world.zones[k];
-  G.movePlayerTo = (x, y) => {
-    G.player.x = x; G.player.y = y; G.player.vx = G.player.vy = 0;
-    G.cam.x = x; G.cam.y = y;
+  /* ----------------------------- 实体工具 ----------------------------- */
+  G.addAnt = function (caste, tile) {
+    const w = G.world;
+    const i = w.nearestWalkable(tile, 4);
+    if (i < 0) return null;
+    const a = new AE.Ant(G, w.ax(i), w.ay(i), caste);
+    a.cur = i;
+    G.ants.push(a);
+    return a;
   };
-  G.clearFoods = () => { G.foods.length = 0; };
-  G.clearEnemies = () => { G.enemies.length = 0; G.allies.length = 0; };
-  G.spawnFood = (x, y, type) => {
-    const f = { x, y, type, taken: false, bob: U.rand(0, 6.28) };
-    G.foods.push(f); return f;
+  G.spawnAnt = function (caste) {
+    const w = G.world;
+    const t = G.colony.rooms.nursery.length ? U.pick(G.colony.rooms.nursery) : (G.queen ? G.queen.cur : w.queenTile);
+    const a = G.addAnt(caste, t);
+    if (a) G.fx.sparkle(a.x, a.y, '#ffe9a8', 10);
+    return a;
   };
-  G.nearestFood = (maxD) => {
-    let best = null, bd = maxD;
+  G.spawnEnemy = function (kind, tile, opts) {
+    const w = G.world;
+    const i = w.nearestWalkable(tile, 5);
+    if (i < 0) return null;
+    const e = new AE.Enemy(G, w.ax(i), w.ay(i), kind, opts);
+    e.cur = i;
+    G.enemies.push(e);
+    return e;
+  };
+  G.spawnEnemyAt = function (kind, x) {
+    const w = G.world, tx = U.clamp(Math.floor(x / T), 1, w.W - 2);
+    const e = new AE.Enemy(G, x, w.surf[tx] * T - 8, kind, {});
+    G.enemies.push(e);
+    return e;
+  };
+  G.onEnemyDied = function (e) {
+    if (e.kind === 'spider') G.spiderDeadDay = G.day;
+    if (e.kind === 'centipede') G.notify('boss_dead', '巨型蜈蚣被击杀！它的残骸足够帝国饱餐数日。', 'good');
+    if (e.kind === 'rqueen') { G.stats.rqueenDead = true; G.endGame('conquest'); }
+  };
+  G.spawnFood = function (i, type, units) {
+    if (i < 0) return null;
+    const w = G.world;
+    const f = { id: ++G.uid, i, x: w.ax(i), y: w.ay(i), type, units, max: units, bob: Math.random() * 6 };
+    G.foods.push(f);
+    G.foodDirty = true;
+    return f;
+  };
+  G.removeFood = function (f) { const k = G.foods.indexOf(f); if (k >= 0) G.foods.splice(k, 1); G.foodDirty = true; };
+  G.foodAt = function (i) {
+    const w = G.world, tx = i % w.W, ty = (i / w.W) | 0;
+    let best = null;
     for (const f of G.foods) {
-      if (f.taken) continue;
-      const d = U.dist(G.player.x, G.player.y, f.x, f.y);
-      if (d <= bd) { bd = d; best = f; }
+      if (f.units <= 0) continue;
+      const fx = f.i % w.W, fy = (f.i / w.W) | 0;
+      if (Math.abs(fx - tx) <= 1 && Math.abs(fy - ty) <= 1) { best = f; if (f.i === i) break; }
     }
     return best;
   };
-  G.nearestLarva = (maxD, hungryOnly) => {
-    let best = null, bd = maxD;
-    for (const l of G.larvae) {
-      if (l.stage !== 'larva') continue;
-      if (hungryOnly && !l.hungry) continue;
-      const d = U.dist(G.player.x, G.player.y, l.x, l.y);
-      if (d <= bd) { bd = d; best = l; }
+  G.layEgg = function (slot, caste) {
+    const w = G.world;
+    const need = Math.max(1, Math.ceil(AE.UNIT_STATS[caste].feeds * G.mods.feedMul));
+    const b = { i: slot, x: w.ax(slot), y: w.ay(slot) + 1, stage: 'egg', caste, t: 0, budget: 0, fed: 0, need, hp: 20, seed: Math.random(), hungry: false };
+    G.brood.push(b);
+    if (G.queen) { G.queen.layAnim = 1.2; G.fx.sparkle(G.queen.x, G.queen.y, '#fff4d0', 6); }
+    G.fx.sparkle(b.x, b.y, '#ffffff', 6);
+    if (G.state === 'play') AE.Audio.lay();
+    G.larvaDirty = true;
+    return b;
+  };
+  G.hungryLarvaNear = function (i) {
+    const w = G.world, x = w.cx(i), y = w.cy(i);
+    let best = null, bd = T * 1.6;
+    for (const b of G.brood) {
+      if (b.stage !== 'larva' || !b.hungry) continue;
+      const d = U.dist(x, y, b.x, b.y);
+      if (d < bd) { bd = d; best = b; }
     }
     return best;
   };
-  G.nearestEnemyTo = (x, y, maxD) => {
-    let best = null, bd = maxD == null ? Infinity : maxD;
+  G.feedLarva = function (b, ant) {
+    b.fed++; b.budget += 8 * G.mods.devMul; b.hungry = false;
+    G.fx.sparkle(b.x, b.y - 3, '#ffd34a', 5);
+    G.larvaDirty = true;
+  };
+  G.broodNear = function (x, y, r) {
+    for (const b of G.brood) if (U.dist(x, y, b.x, b.y) < r) return b;
+    return null;
+  };
+  G.enemyNear = function (x, y, r, hostileOnly) {
+    let best = null, bd = Infinity;
     for (const e of G.enemies) {
-      if (e.dead) continue;
-      const d = U.dist(x, y, e.x, e.y);
-      if (d <= bd) { bd = d; best = e; }
+      if (e.dead || (hostileOnly && !e.hostile)) continue;
+      const d = U.dist(x, y, e.x, e.y) - e.r;
+      if (d <= r && d < bd) { bd = d; best = e; }
     }
     return best;
   };
-  G.randWalkableUnderground = () => {
-    for (let i = 0; i < 60; i++) {
-      const x = U.rand(120, G.world.w - 120);
-      const y = U.rand(G.world.grassY + 130, G.world.h - 120);
-      if (G.world.isWalkable(x, y)) return { x, y };
+  G.playerNear = function (x, y, r) {
+    let best = null, bd = Infinity;
+    for (const a of G.ants) {
+      if (a.dead) continue;
+      const d = U.dist(x, y, a.x, a.y) - a.r;
+      if (d <= r && d < bd) { bd = d; best = a; }
     }
-    return { x: 1300, y: 880 };
+    if (G.queen && !G.queen.dead) { const d = U.dist(x, y, G.queen.x, G.queen.y) - G.queen.r; if (d <= r && d < bd) best = G.queen; }
+    return best;
   };
-  G.randSurface = () => {
-    const s = G.world.surface;
-    return { x: U.rand(s.x + 60, s.x + s.w - 60), y: U.rand(s.y + 30, s.y + s.h - 30) };
-  };
-  G.floatText = (x, y, text, color) => {
-    G.floaters.push({ x, y, text, color: color || '#fff', life: 1.1, vy: -40 });
-  };
-  G.onEnemyKilled = (e) => {
-    G.audio.hit();
-    G.cam.addShake(0.15);
-    G.particles.burst(e.x, e.y, { count: 14, color: e.kind === 'spider' ? '#6a4a3a' : '#ff5a4d', speedMax: 130, grav: 120 });
-    G.floatText(e.x, e.y - 16, '击退！', '#ffd070');
-    G.colony.food += e.kind === 'spider' ? 3 : 1;
+  G.onScreen = function (x, y) {
+    const v = G.cam.view(G.vw, G.vh, 40);
+    return x > v.x0 && x < v.x1 && y > v.y0 && y < v.y1;
   };
 
-  /* --------------------------- 阶段控制 --------------------------- */
-  function enterStage(i, showIntro) {
-    G.stageIndex = i;
-    G.stage = Ant.STAGES[i];
-    G.player.caste = G.stage.caste;
-    G.progress = 0; G.kills = 0;
-    G.colony.day = i + 1;
-    G.stage.onEnter(G);
-    G.goal = G.stage.goal;
-    updateCasteHud();
-    if (showIntro) showToast(G.stage.intro, 3400);
-  }
-
-  function completeStage() {
-    if (G.stageIndex >= Ant.STAGES.length - 1) { winGame(); return; }
-    G.phase = 'promote';
-    G.transitionT = 3.0;
-    G.nextIndex = G.stageIndex + 1;
-    const nxt = Ant.STAGES[G.nextIndex];
-    G.colony.pop += 2;
-    G.audio.promote();
-    showToast({
-      emoji: nxt.icon,
-      title: `晋升 · ${nxt.name}`,
-      sub: `你在「${G.stage.name}」的历练已经足够。\n${nxt.intro.sub}`,
-    }, 2800);
-    Ant.Input.setEnabled(false);
-  }
-
-  function winGame() {
-    G.phase = 'end';
-    G.audio.win();
-    Ant.Input.setEnabled(false);
-    dom.endEmoji.textContent = '👑';
-    dom.endTitle.textContent = '帝国永存';
-    dom.endSub.textContent = '你走完了一只工蚁光荣的一生，帝国因你而兴盛。';
-    dom.endStats.innerHTML = statCard('👥 帝国人口', G.colony.pop) + statCard('🌾 食物储备', G.colony.food)
-      + statCard('🛡️ 蚁后存活', Math.max(0, Math.round(G.queen.hp / G.queen.maxHp * 100)) + '%')
-      + statCard('🌗 度过', '5 天');
-    dom.endScreen.classList.remove('hidden');
-  }
-
-  function loseGame(reason) {
-    G.phase = 'end';
-    G.audio.lose();
-    Ant.Input.setEnabled(false);
-    dom.endEmoji.textContent = reason === 'lose_queen' ? '💔' : '🥀';
-    dom.endTitle.textContent = reason === 'lose_queen' ? '蚁后陨落' : '你倒下了';
-    dom.endSub.textContent = reason === 'lose_queen'
-      ? '蚁后是帝国的心脏。她的逝去让整个巢穴走向终结……'
-      : '你在保卫帝国的战斗中力竭而亡，但你的英勇会被同伴铭记。';
-    dom.endStats.innerHTML = statCard('👥 帝国人口', G.colony.pop) + statCard('🌾 食物储备', G.colony.food)
-      + statCard('⚔️ 击退敌军', G.kills) + statCard('🌗 坚守到', '第 ' + G.colony.day + ' 天');
-    dom.endScreen.classList.remove('hidden');
-  }
-
-  function statCard(lbl, val) {
-    return `<div class="es"><div class="es-val">${val}</div><div class="es-lbl">${lbl}</div></div>`;
-  }
-
-  /* --------------------------- 操作（攻击 / 互动） --------------------------- */
-  function handleAction() {
-    const P = G.player;
-    // 优先：正前方范围内有敌人 -> 攻击
-    let target = null, bd = 52;
-    for (const e of G.enemies) {
-      if (e.dead) continue;
-      const d = U.dist(P.x, P.y, e.x, e.y);
-      if (d > 52) continue;
-      let da = Math.abs(((U.angle(P.x, P.y, e.x, e.y) - P.angle + Math.PI * 3) % (Math.PI * 2)) - Math.PI);
-      if (da < 1.3 && d < bd) { bd = d; target = e; }
+  /* ----------------------------- 挖掘 / 房间 ----------------------------- */
+  G.adjacentDesig = function (i, rock) {
+    const w = G.world, tx = i % w.W, ty = (i / w.W) | 0;
+    let best = -1, bp = -1;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+      const x = tx + dx, y = ty + dy;
+      if (!w.inb(x, y)) continue;
+      const j = y * w.W + x;
+      if (!w.desig[j] || !w.solid(j)) continue;
+      if ((w.tiles[j] === TL.ROCK) !== rock) continue;
+      if (w.digP[j] > bp) { bp = w.digP[j]; best = j; }
     }
-    if (target) {
-      P.attackCd = 0.35; P.mandibleOpen = 1;
-      const dmg = P.caste === 'soldier' ? 24 : 14;
-      const a = U.angle(P.x, P.y, target.x, target.y);
-      target.x += Math.cos(a) * 14; target.y += Math.sin(a) * 14;
-      G.audio.hit(); G.cam.addShake(0.12);
-      G.particles.burst(target.x, target.y, { count: 6, color: '#ffe08a', speedMax: 80 });
-      if (target.hurt(dmg)) { G.kills++; G.onEnemyKilled(target); }
-      return;
+    return best;
+  };
+  G.digTile = function (t, by) {
+    const w = G.world;
+    const old = w.dig(t);
+    G.desigSet.delete(t); G.desigDirty = true;
+    G.stats.dug++;
+    const x = w.cx(t), y = w.cy(t);
+    G.fx.dust(x, y, 10);
+    if (G.onScreen(x, y)) AE.Audio.dug();
+    if (old === TL.AMBER) {
+      const n = 1 + G.mods.amberBonus;
+      G.colony.amber += n;
+      G.fx.text(x, y - 6, `+${n} 琥珀`, '#ffb02e', true); G.fx.sparkle(x, y, '#ffb02e', 14);
+      AE.Audio.objective();
+    } else if (old === TL.CACHE) {
+      G.spawnFood(w.nearestWalkable(t, 2), 'seed', 3);
+      G.fx.text(x, y - 6, '种子窖！', '#ffe08a');
     }
-    // 否则交给阶段互动
-    if (G.stage && G.stage.onAction) G.stage.onAction(G);
+    if (w.room[t]) G.roomsDirty = true;
+  };
+  G.dumpDirt = function (i) {
+    const w = G.world;
+    if (i < 0) return;
+    const tx = i % w.W;
+    if (!w.underground(i)) { w.mounds[tx] = Math.min(60, w.mounds[tx] + 1); G.fx.dust(w.cx(i), w.cy(i) + 4, 3); }
+  };
+  G.designate = function (i, on) {
+    const w = G.world;
+    if (on) {
+      if (!w.canDesignate(i, G.mods.majors)) return false;
+      if (w.desig[i]) return false;
+      w.desig[i] = 1; G.desigSet.add(i);
+    } else {
+      if (!w.desig[i]) return false;
+      w.desig[i] = 0; w.digP[i] = 0; G.desigSet.delete(i);
+    }
+    G.desigDirty = true;
+    return true;
+  };
+  G.setRoom = function (i, type) {
+    const w = G.world;
+    if (!w.underground(i) || i % w.W === 0) return false;
+    const cur = w.room[i];
+    if (cur === ROOM.QUEEN || cur === ROOM.RIVAL) return false;
+    if (w.tiles[i] === TL.BEDROCK || (w.tiles[i] === TL.ROCK && !G.mods.majors)) return false;
+    if (Math.floor(i / w.W) === w.surf[i % w.W]) return false; // 地表那一层不行
+    if (cur === type) return false;
+    w.room[i] = type;
+    if (type && w.solid(i)) G.designate(i, true);
+    G.roomsDirty = true;
+    return true;
+  };
+
+  /* ----------------------------- 导航场调度 ----------------------------- */
+  function walkSources(list) { const w = G.world, out = []; for (const i of list) if (w.walk[i]) out.push(i); return out; }
+  function digSources(rock) {
+    const w = G.world, out = [];
+    for (const d of G.desigSet) {
+      if (!w.solid(d) || (w.tiles[d] === TL.ROCK) !== rock) continue;
+      const tx = d % w.W, ty = (d / w.W) | 0;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+        const x = tx + dx, y = ty + dy;
+        if (!w.inb(x, y)) continue;
+        const j = y * w.W + x;
+        if (w.walk[j]) out.push(j);
+      }
+    }
+    return out;
   }
+  function dumpSources() {
+    const w = G.world, out = [];
+    for (let tx = 1; tx < w.W - 1; tx++) {
+      if (w.solid(w.idx(tx, w.surf[tx]))) continue; // 不是洞口
+      for (let dx = -4; dx <= 4; dx++) {
+        if (Math.abs(dx) < 2) continue;
+        const x = tx + dx; if (x < 1 || x >= w.W - 1) continue;
+        const j = w.idx(x, w.surf[x] - 1);
+        if (w.walk[j]) out.push(j);
+      }
+    }
+    return out;
+  }
+  const FIELD_SRC = {
+    queen: () => [G.queen && !G.queen.dead ? G.queen.cur : G.world.queenTile],
+    granary: () => walkSources(G.colony.rooms.granary),
+    nursery: () => walkSources(G.colony.rooms.nursery),
+    barracks: () => walkSources(G.colony.rooms.barracks),
+    dig: () => digSources(false),
+    rock: () => digSources(true),
+    dump: dumpSources,
+    rally: () => (G.flags.rally >= 0 ? [G.world.nearestWalkable(G.flags.rally, 3)] : []),
+    food: () => {
+      const w = G.world, fl = G.flags.forage, out = [];
+      for (const f of G.foods) {
+        if (f.units <= 0) continue;
+        let c = 0;
+        if (fl >= 0) { const d = U.dist(f.i % w.W, (f.i / w.W) | 0, fl % w.W, (fl / w.W) | 0); c = d < 14 ? 0 : 30; }
+        if (!w.underground(f.i) && G.env.daylight < 0.4 && !G.mods.nocturnal) c += 8;
+        out.push({ i: f.i, c });
+      }
+      return out;
+    },
+    larva: () => G.brood.filter((b) => b.stage === 'larva' && b.hungry).map((b) => G.world.nearestWalkable(b.i, 1)),
+    enemy: () => {
+      const w = G.world, out = [];
+      for (const e of G.enemies) if (!e.dead && e.hostile && e.cur >= 0 && w.fog[e.cur]) out.push(w.nearestWalkable(e.cur, 2));
+      return out;
+    },
+  };
+  const DYN = { food: 0.6, larva: 0.7, enemy: 0.35 };
+  G.updateFields = function (all) {
+    const w = G.world, M = G.fieldMeta;
+    if (G.terrainChanged) {
+      G.terrainChanged = false;
+      for (const k of ['queen', 'granary', 'nursery', 'barracks', 'dig', 'rock', 'dump', 'rally']) (M[k] || (M[k] = {})).dirty = true;
+      for (const k in DYN) (M[k] || (M[k] = {})).dirty = true;
+    }
+    if (G.desigDirty) { G.desigDirty = false; for (const k of ['dig', 'rock']) (M[k] || (M[k] = {})).dirty = true; }
+    if (G.foodDirty) { G.foodDirty = false; (M.food || (M.food = {})).soon = true; }
+    if (G.larvaDirty) { G.larvaDirty = false; (M.larva || (M.larva = {})).soon = true; }
+    let budget = all ? 99 : 3;
+    const order = ['queen', 'dig', 'granary', 'food', 'enemy', 'larva', 'nursery', 'barracks', 'rock', 'dump', 'rally'];
+    for (const k of order) {
+      const m = M[k] || (M[k] = { dirty: true });
+      m.t = (m.t || 0) - (all ? 999 : G.dt || 0);
+      const due = m.dirty ? m.t <= -0.15 || all : (DYN[k] != null && (m.t <= 0 || (m.soon && m.t <= DYN[k] - 0.2)));
+      if (!due || budget <= 0) continue;
+      G.F[k].compute(FIELD_SRC[k]());
+      m.dirty = false; m.soon = false; m.t = DYN[k] != null ? DYN[k] : 0.4;
+      budget--;
+    }
+  };
 
-  /* --------------------------- 主循环 --------------------------- */
-  let last = performance.now();
-  function frame(now) {
-    // 自愈：若视口尺寸变化（含首帧布局未就绪的情况）则重建后备缓冲
-    if (viewW !== window.innerWidth || viewH !== window.innerHeight ||
-        canvas.width === 0 || canvas.height === 0) resize();
+  /* ----------------------------- 通知 ----------------------------- */
+  G.notify = function (key, text, type = 'info', tile) { if (G.ui) G.ui.notify(text, type, tile); };
+  G.warn = function (key, text) {
+    const now = G.time;
+    if (G.warnT[key] && now - G.warnT[key] < 25) return;
+    G.warnT[key] = now;
+    G.notify(key, text, 'warn');
+  };
 
-    let dt = (now - last) / 1000;
-    last = now;
-    dt = Math.min(dt, 0.05); // 防止卡顿导致穿墙
+  /* ----------------------------- 结束 ----------------------------- */
+  G.endGame = function (kind) {
+    if (G.ended && kind !== 'conquest') return;
+    G.ended = true;
+    G.ui.showEnd(kind);
+  };
+
+  /* ==========================================================================
+     每帧更新
+     ========================================================================== */
+  G.update = function (dt) {
+    G.dt = dt;
     G.time += dt;
+    const w = G.world;
+    AE.Director.update(G, dt);
+    if (G.state !== 'play' && G.state !== 'menu') return;
+    if (G.roomsDirty) {
+      G.roomsDirty = false; G.colony.recount(); w.lightDirty = true;
+      for (const k of ['granary', 'nursery', 'barracks']) (G.fieldMeta[k] || (G.fieldMeta[k] = {})).dirty = true;
+    }
+    G.updateFields(false);
+    w.updateWater(dt, G.mods.waxy ? 2.5 : 1);
+    w.decayTrail(dt);
+    G.colony.update(dt);
 
-    if (G.phase === 'play') update(dt);
-    else if (G.phase === 'promote') {
-      G.transitionT -= dt;
-      G.player.update(dt, G.world);      // 允许惯性滑行
-      G.queen.update(dt);
-      for (const n of G.npcs) n.update(dt);
-      G.particles.update(dt);
-      updateFloaters(dt);
-      G.cam.follow(G.player.x, G.player.y, dt);
-      clampCam();
-      if (G.transitionT <= 0) { enterStage(G.nextIndex, false); G.phase = 'play'; Ant.Input.setEnabled(true); }
+    // 计数
+    let hungry = 0, nectar = 0;
+    for (const b of G.brood) if (b.hungry) hungry++;
+    for (const a of G.ants) if (a.carry === 'nectar') nectar++;
+    G.counts.hungry = hungry; G.counts.nectar = nectar;
+
+    // 幼体发育
+    const dev = G.mods.devMul;
+    for (let k = G.brood.length - 1; k >= 0; k--) {
+      const b = G.brood[k];
+      if (w.water[b.i] > 0.5) { b.hp -= dt * 3; if (Math.random() < dt * 3) G.fx.burst(b.x, b.y - 2, { count: 1, color: '#bfe0ff', smin: 4, smax: 10, grav: -30 }); }
+      if (b.hp <= 0) { G.brood.splice(k, 1); G.warn('brood_dead', '一个幼体死去了（被淹没或被吞食）。'); G.larvaDirty = true; continue; }
+      if (b.stage === 'egg') { b.t += dt; if (b.t >= 12 * dev) { b.stage = 'larva'; b.t = 0; b.hungry = true; G.larvaDirty = true; } }
+      else if (b.stage === 'larva') {
+        if (b.budget > 0) { b.budget -= dt; b.t += dt; }
+        const was = b.hungry;
+        b.hungry = b.budget <= 0 && b.fed < b.need;
+        if (b.hungry !== was) G.larvaDirty = true;
+        if (b.fed >= b.need && b.budget <= 0) { b.stage = 'pupa'; b.t = 0; }
+      } else {
+        b.t += dt;
+        if (b.t >= 14 * dev) {
+          G.brood.splice(k, 1);
+          const a = G.addAnt(b.caste, b.i);
+          G.stats.hatched++;
+          if (a) { G.fx.sparkle(a.x, a.y, '#ffe9a8', 12); G.fx.text(a.x, a.y - 10, '新的' + AE.UNIT_STATS[b.caste].label + '！', '#ffe9a8'); }
+          if (G.onScreen(b.x, b.y)) AE.Audio.hatch();
+        }
+      }
     }
 
-    render();
-    Ant.Input.endFrame();
-    requestAnimationFrame(frame);
-  }
-
-  function update(dt) {
-    if (Ant.Input.justPressed('action')) handleAction();
-
-    G.player.update(dt, G.world);
-    G.queen.update(dt);
-    for (const n of G.npcs) n.update(dt);
-    for (const l of G.larvae) l.update(dt);
-    G.particles.update(dt);
-    G.pher.update(dt);
-    updateFloaters(dt);
-
-    // 阶段逻辑
-    const res = G.stage.onUpdate(G, dt);
-
-    // HP 缓慢恢复（非战斗阶段）
-    if (G.stage.id !== 'soldier' && G.player.hp < G.player.maxHp) G.player.hp = Math.min(G.player.maxHp, G.player.hp + dt * 4);
-
-    G.cam.follow(G.player.x, G.player.y, dt);
-    clampCam();
-    updateHud();
-
-    if (res === 'complete') completeStage();
-    else if (res === 'lose_queen' || res === 'lose_player') loseGame(res);
-    else if (G.player.hp <= 0) loseGame('lose_player');
-  }
-
-  function updateFloaters(dt) {
-    for (let i = G.floaters.length - 1; i >= 0; i--) {
-      const f = G.floaters[i];
-      f.y += f.vy * dt; f.vy *= 0.94; f.life -= dt;
-      if (f.life <= 0) G.floaters.splice(i, 1);
+    // 单位
+    if (G.queen && !G.queen.dead) G.queen.update(dt);
+    for (const a of G.ants) if (!a.dead) a.update(dt);
+    for (const e of G.enemies) if (!e.dead) e.update(dt);
+    // 视野
+    G.revealT = (G.revealT || 0) - dt;
+    if (G.revealT <= 0) {
+      G.revealT = 0.4;
+      const r = 3.2 * G.mods.vision;
+      for (const a of G.ants) if (!a.dead && a.cur >= 0 && w.underground(a.cur)) w.reveal(a.cur % w.W, (a.cur / w.W) | 0, a.caste === 'worker' ? r : r * 1.3);
     }
-  }
+    // 清理
+    if (G.ants.some((a) => a.dead)) G.ants = G.ants.filter((a) => !a.dead);
+    if (G.enemies.some((e) => e.dead)) { G.enemies = G.enemies.filter((e) => !e.dead); G.fieldMeta.enemy && (G.fieldMeta.enemy.soon = true); }
+    if (G.queen && G.queen.dead && !G.ended && G.state === 'play') { G.ended = true; G.ui.showEnd('queen'); }
+    G.fx.update(dt, G);
+    // 目标
+    if (G.state === 'play') G.ui.checkObjectives();
+  };
 
-  function clampCam() {
-    const hw = viewW / 2 / G.cam.zoom, hh = viewH / 2 / G.cam.zoom;
-    G.cam.x = U.clamp(G.cam.x, Math.min(hw, G.world.w / 2), Math.max(G.world.w - hw, G.world.w / 2));
-    G.cam.y = U.clamp(G.cam.y, Math.min(hh, G.world.h / 2), Math.max(G.world.h - hh, G.world.h / 2));
-  }
-
-  /* --------------------------- 渲染 --------------------------- */
-  function render() {
+  /* ==========================================================================
+     渲染
+     ========================================================================== */
+  G.render = function (rdt) {
+    const w = G.world, cam = G.cam, ren = G.ren, env = G.env;
+    if (!w) return;
+    const vw = G.vw, vh = G.vh;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, viewW, viewH);
-    ctx.fillStyle = '#0d0906';
-    ctx.fillRect(0, 0, viewW, viewH);
+    ren.drawSky(ctx, vw, vh, cam, env);
+    ren.drawParallax(ctx, vw, vh, cam, env);
+    cam.apply(ctx, vw, vh, dpr);
+    const view = cam.view(vw, vh, 24);
+    G.onSurfaceView = view.y0 < (w.surf[w.nestX] + 4) * T;
 
-    ctx.save();
-    G.cam.apply(ctx, viewW, viewH);
-
-    // 视野范围（信息素裁剪）
-    const tl = G.cam.toWorld(0, 0, viewW, viewH);
-    const br = G.cam.toWorld(viewW, viewH, viewW, viewH);
-    const view = { x0: tl.x, y0: tl.y, x1: br.x, y1: br.y };
-
-    G.world.draw(ctx);
-    G.pher.draw(ctx, view);
+    ren.drawTerrain(ctx, view);
+    ren.drawSurfaceBack(ctx, view, env);
+    drawMounds(ctx, view);
+    drawAphids(ctx, view);
+    const showRoomGrid = G.tool.startsWith('room') || G.tool === 'clearRoom';
+    ren.drawRooms(ctx, view, G, showRoomGrid);
+    ren.drawTrails(ctx, view, G.time);
 
     // 食物
     for (const f of G.foods) {
-      if (f.taken) continue;
-      const bob = Math.sin(G.time * 3 + f.bob) * 2;
-      ctx.fillStyle = 'rgba(0,0,0,0.2)';
-      ctx.beginPath(); ctx.ellipse(f.x, f.y + 6, 8, 3, 0, 0, 6.28); ctx.fill();
-      Ant.drawFoodIcon(ctx, f.x, f.y - 3 + bob, f.type, 1);
+      if (f.x < view.x0 || f.x > view.x1 || f.y < view.y0 || f.y > view.y1 || !w.fog[f.i]) continue;
+      const big = f.type === 'berry' || f.type === 'insect' || f.type === 'corpse';
+      AE.drawFood(ctx, f.type, f.x, f.y + (big ? 4 : 1.5), big ? 1 : 1.1, f.units / f.max);
     }
-
-    // 幼虫
-    for (const l of G.larvae) l.draw(ctx);
-    // 蚁后
-    G.queen.draw(ctx);
-    // NPC / 友军
-    for (const n of G.npcs) n.draw(ctx);
-    for (const al of G.allies) al.draw(ctx);
-    // 敌人
-    for (const e of G.enemies) e.draw(ctx);
-    // 玩家
-    G.player.draw(ctx);
-
-    // 阶段附加绘制（挖掘标记等）
-    if (G.stage && G.stage.drawWorld) G.stage.drawWorld(G, ctx);
-
-    // 粒子
-    G.particles.draw(ctx);
-
-    // 漂浮文字
-    ctx.textAlign = 'center';
-    for (const f of G.floaters) {
-      ctx.globalAlpha = U.clamp(f.life, 0, 1);
-      ctx.font = '800 15px "PingFang SC","Microsoft YaHei",sans-serif';
-      ctx.fillStyle = 'rgba(0,0,0,0.5)';
-      ctx.fillText(f.text, f.x + 1, f.y + 1);
-      ctx.fillStyle = f.color;
-      ctx.fillText(f.text, f.x, f.y);
+    for (const b of G.brood) if (b.x > view.x0 && b.x < view.x1 && b.y > view.y0 && b.y < view.y1) AE.drawBrood(ctx, b, G.time);
+    if (G.queen && !G.queen.dead) G.queen.draw(ctx, G);
+    for (const e of G.enemies) {
+      if (e.x < view.x0 || e.x > view.x1 || e.y < view.y0 || e.y > view.y1) continue;
+      if (e.cur >= 0 && !w.fog[e.cur]) continue;
+      e.draw(ctx, G);
     }
-    ctx.globalAlpha = 1;
+    for (const a of G.ants) if (a.x > view.x0 && a.x < view.x1 && a.y > view.y0 && a.y < view.y1) a.draw(ctx, G);
+    G.fx.draw(ctx);
+    ren.drawWater(ctx, view, G.time);
+    ren.drawBlades(ctx, view, env, true);
 
-    ctx.restore();
+    // 光照/迷雾
+    G.shadeT = (G.shadeT || 0) - rdt;
+    if (G.shadeT <= 0) { G.shadeT = 0.1; ren.updateShade(env); }
+    ren.drawShade(ctx);
 
-    // 屏幕空间：暗角 + 受伤/危机红闪
-    drawVignette();
-  }
+    drawDesignations(ctx, view);
+    if (showRoomGrid) drawRoomOutlines(ctx, view);
+    drawFlags(ctx);
+    G.fx.drawTexts(ctx);
+    if (G.state === 'play') drawCursor(ctx);
 
-  function drawVignette() {
-    const g = ctx.createRadialGradient(viewW / 2, viewH / 2, Math.min(viewW, viewH) * 0.35,
-      viewW / 2, viewH / 2, Math.max(viewW, viewH) * 0.72);
-    g.addColorStop(0, 'rgba(0,0,0,0)');
-    g.addColorStop(1, 'rgba(0,0,0,0.45)');
-    ctx.fillStyle = g;
-    ctx.fillRect(0, 0, viewW, viewH);
-    // 危机红闪
-    let red = 0;
-    if (G.player.invuln > 0.4) red = 0.25;
-    if (G.stage && G.stage.id === 'soldier' && G.queen.hp < G.queen.maxHp * 0.35) red = Math.max(red, 0.12 + Math.sin(G.time * 6) * 0.06);
-    if (red > 0) { ctx.fillStyle = `rgba(220,40,30,${red})`; ctx.fillRect(0, 0, viewW, viewH); }
-  }
-
-  /* --------------------------- HUD --------------------------- */
-  function updateCasteHud() {
-    dom.casteIcon.textContent = G.stage.icon;
-    dom.casteName.textContent = G.stage.name;
-    dom.casteSub.textContent = G.stage.sub;
-    dom.objText.textContent = G.stage.objective;
-  }
-  function updateHud() {
-    dom.pop.textContent = G.colony.pop;
-    dom.food.textContent = G.colony.food;
-    dom.colony.textContent = Math.max(0, Math.round(G.colony.health)) + '%';
-    dom.day.textContent = '第 ' + G.colony.day + ' 天';
-    dom.objProg.textContent = `${G.progress} / ${G.goal}`;
-    dom.objBar.style.width = U.clamp(G.progress / G.goal, 0, 1) * 100 + '%';
-    dom.hp.style.width = U.clamp(G.player.hp / G.player.maxHp, 0, 1) * 100 + '%';
-    dom.stam.style.width = U.clamp(G.player.stamina / G.player.maxStam, 0, 1) * 100 + '%';
-    const f = G.player.carrying ? Ant.FOOD[G.player.carrying] : null;
-    dom.carry.textContent = f ? f.emoji : '—';
-    const hint = G.stage.hint ? G.stage.hint(G) : '';
-    if (hint) { dom.hint.textContent = hint; dom.hint.classList.add('show'); }
-    else dom.hint.classList.remove('show');
-  }
-
-  let toastTimer = null;
-  function showToast(obj, ms) {
-    dom.toast.innerHTML =
-      `<div class="t-emoji">${obj.emoji}</div><div class="t-title">${obj.title}</div>` +
-      `<div class="t-sub">${(obj.sub || '').replace(/\n/g, '<br>')}</div>`;
-    dom.toast.classList.remove('hidden');
-    requestAnimationFrame(() => dom.toast.classList.add('show'));
-    if (toastTimer) clearTimeout(toastTimer);
-    if (ms > 0) toastTimer = setTimeout(() => dom.toast.classList.remove('show'), ms);
-  }
-
-  /* --------------------------- 启动 / 重开 --------------------------- */
-  function startGame() {
-    G.audio.unlock();
-    // 重置
-    G.colony = { pop: 12, food: 6, health: 100, day: 1 };
-    G.player = new Ant.Player(G.world.entrance.x, G.world.zones.nursery.cy);
-    G.queen = new Ant.Queen(G.world.zones.queen.cx, G.world.zones.queen.cy + 10);
-    G.larvae.length = 0; G.foods.length = 0; G.enemies.length = 0; G.allies.length = 0; G.floaters.length = 0;
-    for (const e of G.world.expansions) { e.dug = false; e._dig = 0; }
-    G.world.prerender();
-    seedAmbient();
-
-    dom.startScreen.classList.add('hidden');
-    dom.endScreen.classList.add('hidden');
-    dom.hud.classList.remove('hidden');
-    Ant.Input.setEnabled(true);
-    G.phase = 'play';
-    enterStage(0, true);
-    updateHud();
-  }
-
-  document.getElementById('btn-start').addEventListener('click', startGame);
-  document.getElementById('btn-restart').addEventListener('click', startGame);
-  // 键盘也能开始
-  window.addEventListener('keydown', (e) => {
-    if ((G.phase === 'menu' || G.phase === 'end') && (e.code === 'Enter' || e.code === 'Space')) {
-      if (!dom.startScreen.classList.contains('hidden') || !dom.endScreen.classList.contains('hidden')) startGame();
+    // 屏幕空间
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    G.fx.drawWeather(ctx, vw, vh, env, rdt, cam);
+    const vg = ctx.createRadialGradient(vw / 2, vh / 2, Math.min(vw, vh) * 0.45, vw / 2, vh / 2, Math.max(vw, vh) * 0.75);
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.5)');
+    ctx.fillStyle = vg; ctx.fillRect(0, 0, vw, vh);
+    if (G.queen && !G.queen.dead && G.queen.hp < G.queen.maxHp * 0.4 && G.state === 'play') {
+      ctx.fillStyle = `rgba(200,30,20,${0.08 + Math.sin(G.time * 6) * 0.05})`; ctx.fillRect(0, 0, vw, vh);
     }
-  });
+  };
 
-  // 初始 ambient 供开场展示
-  seedAmbient();
-  requestAnimationFrame(frame);
+  function drawMounds(ctx, view) {
+    const w = G.world;
+    const x0 = Math.max(1, Math.floor(view.x0 / T)), x1 = Math.min(w.W - 2, Math.ceil(view.x1 / T));
+    for (let tx = x0; tx <= x1; tx++) {
+      const m = w.mounds[tx];
+      if (!m) continue;
+      const x = tx * T + 8, y = w.surf[tx] * T + 1, r = 4 + Math.sqrt(m) * 2.2;
+      const g = ctx.createRadialGradient(x - r * 0.3, y - r * 0.6, 1, x, y, r * 1.2);
+      g.addColorStop(0, '#8a5f3a'); g.addColorStop(1, '#4a2e18');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.ellipse(x, y, r * 1.3, r * 0.75, 0, Math.PI, 0); ctx.fill();
+      ctx.fillStyle = 'rgba(255,220,170,0.15)';
+      for (let k = 0; k < Math.min(8, m); k++) { ctx.beginPath(); ctx.arc(x - r + U.hash(tx * 31 + k) * r * 2, y - U.hash(tx + k * 7) * r * 0.6, 1, 0, TAU); ctx.fill(); }
+    }
+  }
+  function drawAphids(ctx, view) {
+    const w = G.world;
+    if (G.env.season === 'winter') return;
+    for (const a of G.aphids) {
+      if (a.x < view.x0 - 40 || a.x > view.x1 + 40) continue;
+      const tx = Math.floor(a.x / T), gy = w.surf[tx] * T;
+      // 一株带蚜虫的嫩茎
+      ctx.strokeStyle = '#4a8a2a'; ctx.lineWidth = 3;
+      const sw = Math.sin(G.time * 1.1 + a.x) * 3;
+      ctx.beginPath(); ctx.moveTo(a.x, gy); ctx.quadraticCurveTo(a.x + 2, gy - 30, a.x + sw, gy - 58); ctx.stroke();
+      ctx.fillStyle = '#5aa83a';
+      ctx.beginPath(); ctx.ellipse(a.x + sw + 8, gy - 52, 10, 4, -0.5, 0, TAU); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(a.x - 8, gy - 30, 9, 3.5, 0.6, 0, TAU); ctx.fill();
+      for (let k = 0; k < 6; k++) {
+        const yy = gy - 12 - k * 7, xx = a.x + (k % 2 ? 2.5 : -2.5) + sw * (k / 6);
+        ctx.fillStyle = '#9ed85a'; ctx.beginPath(); ctx.ellipse(xx, yy, 2.2, 1.7, 0, 0, TAU); ctx.fill();
+        ctx.fillStyle = '#2a4a1a'; ctx.beginPath(); ctx.arc(xx + 1.6, yy - 0.4, 0.5, 0, TAU); ctx.fill();
+      }
+    }
+  }
+  function drawDesignations(ctx, view) {
+    const w = G.world;
+    const t = G.time;
+    for (const i of G.desigSet) {
+      const x = (i % w.W) * T, y = ((i / w.W) | 0) * T;
+      if (x < view.x0 - T || x > view.x1 || y < view.y0 - T || y > view.y1) continue;
+      const rock = w.tiles[i] === TL.ROCK;
+      ctx.fillStyle = rock ? 'rgba(160,190,255,0.16)' : 'rgba(255,200,90,0.16)';
+      ctx.fillRect(x + 1, y + 1, T - 2, T - 2);
+      ctx.strokeStyle = rock ? 'rgba(170,200,255,0.7)' : 'rgba(255,210,110,0.75)';
+      ctx.lineWidth = 0.8;
+      ctx.setLineDash([3, 2]); ctx.lineDashOffset = -t * 6;
+      ctx.strokeRect(x + 1.5, y + 1.5, T - 3, T - 3);
+      ctx.setLineDash([]);
+      const p = w.digP[i];
+      if (p > 0) {
+        ctx.strokeStyle = 'rgba(30,15,5,0.85)'; ctx.lineWidth = 1;
+        ctx.beginPath();
+        const n = Math.ceil(p * 5);
+        for (let k = 0; k < n; k++) { const h = U.hash(i * 5 + k); ctx.moveTo(x + 8, y + 8); ctx.lineTo(x + 8 + Math.cos(h * TAU) * 7 * p, y + 8 + Math.sin(h * TAU) * 7 * p); }
+        ctx.stroke();
+      }
+    }
+  }
+  function drawRoomOutlines(ctx, view) {
+    const w = G.world;
+    const x0 = Math.max(0, Math.floor(view.x0 / T)), y0 = Math.max(0, Math.floor(view.y0 / T));
+    const x1 = Math.min(w.W - 1, Math.ceil(view.x1 / T)), y1 = Math.min(w.H - 1, Math.ceil(view.y1 / T));
+    for (let ty = y0; ty <= y1; ty++) for (let tx = x0; tx <= x1; tx++) {
+      const i = ty * w.W + tx, r = w.room[i];
+      if (!r || !w.fog[i]) continue;
+      ctx.fillStyle = U.rgba(AE.ROOMDEF[r].color, 0.22);
+      ctx.fillRect(tx * T + 0.5, ty * T + 0.5, T - 1, T - 1);
+    }
+  }
+  function drawFlag(ctx, i, col, label) {
+    const w = G.world, x = w.cx(i), y = w.cy(i) + 6;
+    const wave = Math.sin(G.time * 5) * 2;
+    ctx.strokeStyle = '#2a1a0a'; ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, y - 26); ctx.stroke();
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.moveTo(x, y - 26); ctx.quadraticCurveTo(x + 8, y - 25 + wave, x + 15, y - 22 + wave); ctx.lineTo(x, y - 17); ctx.fill();
+    const g = ctx.createRadialGradient(x, y, 0, x, y, 40);
+    g.addColorStop(0, U.rgba(col, 0.25)); g.addColorStop(1, U.rgba(col, 0));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, 40, 0, TAU); ctx.fill();
+    ctx.font = '700 6px "Microsoft YaHei",sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff'; ctx.fillText(label, x + 7, y - 29);
+  }
+  function drawFlags(ctx) {
+    if (G.flags.forage >= 0) drawFlag(ctx, G.flags.forage, '#7ef7c8', '觅食');
+    if (G.flags.rally >= 0) drawFlag(ctx, G.flags.rally, '#ff6a4d', '集结');
+  }
+  function drawCursor(ctx) {
+    const m = AE.Input.mouse;
+    if (!m.inside || G.ui.overUI) return;
+    const p = G.cam.toWorld(m.sx, m.sy, G.vw, G.vh);
+    const tx = Math.floor(p.x / T), ty = Math.floor(p.y / T);
+    const tool = G.tool;
+    if (tool === 'select') return;
+    const brushTools = ['dig', 'cancel', 'room:nursery', 'room:granary', 'room:barracks', 'room:fungus', 'clearRoom'];
+    const col = tool === 'dig' ? '#ffd270' : tool === 'cancel' ? '#ff7a6a' : tool === 'clearRoom' ? '#cccccc' : tool.startsWith('room:') ? AE.ROOMDEF[ROOM[tool.slice(5).toUpperCase()]].color : tool === 'forage' ? '#7ef7c8' : '#ff6a4d';
+    if (brushTools.includes(tool)) {
+      const b = G.brush, o = Math.floor((b - 1) / 2);
+      ctx.strokeStyle = col; ctx.lineWidth = 1.2;
+      ctx.strokeRect((tx - o) * T, (ty - o) * T, b * T, b * T);
+      ctx.fillStyle = U.rgba(col, 0.12);
+      ctx.fillRect((tx - o) * T, (ty - o) * T, b * T, b * T);
+    } else {
+      ctx.strokeStyle = col; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(tx * T + 8, ty * T + 8, 8, 0, TAU); ctx.stroke();
+    }
+  }
 
-  // 调试 / 自动化测试钩子（不影响正常游玩）
-  G._test = { startGame, enterStage, update, render, resize, handleAction, dom };
+  /* ==========================================================================
+     玩家输入：相机 + 工具
+     ========================================================================== */
+  G.handleInput = function (rdt) {
+    const I = AE.Input, m = I.mouse, cam = G.cam;
+    // 相机平移
+    const pan = 520 / cam.zoom * rdt;
+    if (I.down('KeyW') || I.down('ArrowUp')) cam.y -= pan;
+    if (I.down('KeyS') || I.down('ArrowDown')) cam.y += pan;
+    if (I.down('KeyA') || I.down('ArrowLeft')) cam.x -= pan;
+    if (I.down('KeyD') || I.down('ArrowRight')) cam.x += pan;
+    if (AE.settings.edgePan && m.inside && !G.ui.overUI && document.hasFocus()) {
+      const e = 6;
+      if (m.sx < e) cam.x -= pan; if (m.sx > G.vw - e) cam.x += pan;
+      if (m.sy < e) cam.y -= pan; if (m.sy > G.vh - e) cam.y += pan;
+    }
+    if (m.wheel) cam.zoomAt(m.wheel > 0 ? 1 / 1.15 : 1.15, m.sx, m.sy, G.vw, G.vh);
+    if ((m.down[1] || (m.down[2] && m.dragDist > 6)) && (m.dx || m.dy)) { cam.x -= m.dx / cam.zoom; cam.y -= m.dy / cam.zoom; }
+
+    if (G.state !== 'play') return;
+    // 快捷键
+    const keys = { Digit1: 'dig', Digit2: 'cancel', Digit3: 'room:nursery', Digit4: 'room:granary', Digit5: 'room:barracks', Digit6: 'room:fungus', Digit7: 'clearRoom', KeyF: 'forage', KeyR: 'rally', KeyQ: 'select' };
+    for (const k in keys) if (I.hit(k)) G.ui.setTool(keys[k]);
+    if (I.hit('Escape')) { if (G.tool !== 'select') G.ui.setTool('select'); else G.ui.togglePause(); }
+    if (I.hit('BracketLeft')) G.ui.setBrush(Math.max(1, G.brush - 1));
+    if (I.hit('BracketRight')) G.ui.setBrush(Math.min(4, G.brush + 1));
+    if (I.hit('Space')) G.ui.setSpeed(G.paused ? G.speed : 0);
+    if (I.hit('Equal') || I.hit('NumpadAdd')) G.ui.setSpeed(Math.min(3, (G.paused ? 0 : G.speed) + 1));
+    if (I.hit('Minus') || I.hit('NumpadSubtract')) G.ui.setSpeed(Math.max(0, (G.paused ? 0 : G.speed) - 1));
+    if (I.hit('KeyH')) G.ui.jumpHome();
+
+    // 右键：取消工具 / 撤旗
+    if (m.justUp[2] && m.dragDist <= 6 && !G.ui.overUI) {
+      if (G.tool === 'rally' || G.tool === 'forage') { G.flags[G.tool] = -1; G.fieldMeta[G.tool === 'rally' ? 'rally' : 'food'].dirty = true; if (G.tool === 'forage') G.foodDirty = true; }
+      G.ui.setTool('select');
+    }
+    if (G.ui.overUI) return;
+    const p = cam.toWorld(m.sx, m.sy, G.vw, G.vh);
+    const w = G.world;
+    const tx = Math.floor(p.x / T), ty = Math.floor(p.y / T);
+    G.hoverTile = w.inb(tx, ty) ? ty * w.W + tx : -1;
+    G.hoverPos = p;
+    if (!m.down[0] && !m.justDown[0]) { G.paintMode = null; return; }
+    const tool = G.tool;
+    if (tool === 'forage' || tool === 'rally') {
+      if (m.justDown[0] && G.hoverTile >= 0) {
+        G.flags[tool] = G.hoverTile;
+        if (tool === 'rally') G.fieldMeta.rally.dirty = true; else G.foodDirty = true;
+        G.fx.ring(w.cx(G.hoverTile), w.cy(G.hoverTile), tool === 'rally' ? '#ff6a4d' : '#7ef7c8', 40);
+        AE.Audio.click();
+      }
+      return;
+    }
+    if (tool === 'select') {
+      if (m.justDown[0]) G.ui.inspect(p.x, p.y);
+      return;
+    }
+    // 笔刷工具（在相邻两帧之间插值，避免快速拖动漏格）
+    const last = G.lastPaint;
+    const pts = [];
+    if (m.justDown[0] || !last) pts.push([tx, ty]);
+    else {
+      const n = Math.max(Math.abs(tx - last[0]), Math.abs(ty - last[1]));
+      for (let k = 1; k <= n; k++) pts.push([Math.round(U.lerp(last[0], tx, k / n)), Math.round(U.lerp(last[1], ty, k / n))]);
+    }
+    G.lastPaint = [tx, ty];
+    if (m.justDown[0]) {
+      // 挖掘工具：按下时若点在已规划格上则进入取消模式
+      const i0 = G.hoverTile;
+      G.paintMode = tool === 'dig' && (I.down('ShiftLeft') || I.down('ShiftRight') || (i0 >= 0 && w.desig[i0])) ? 'erase' : 'paint';
+    }
+    let changed = 0;
+    const b = G.brush, o = Math.floor((b - 1) / 2);
+    for (const [cx, cy] of pts) for (let y = cy - o; y < cy - o + b; y++) for (let x = cx - o; x < cx - o + b; x++) {
+      if (!w.inb(x, y)) continue;
+      const i = y * w.W + x;
+      if (tool === 'dig') changed += G.designate(i, G.paintMode !== 'erase') ? 1 : 0;
+      else if (tool === 'cancel') changed += G.designate(i, false) ? 1 : 0;
+      else if (tool === 'clearRoom') changed += G.setRoom(i, ROOM.NONE) ? 1 : 0;
+      else if (tool.startsWith('room:')) changed += G.setRoom(i, ROOM[tool.slice(5).toUpperCase()]) ? 1 : 0;
+    }
+    if (changed && m.justDown[0]) AE.Audio.click();
+    if (!m.down[0]) G.lastPaint = null;
+  };
+
+  G.resize = resize;
+  G.ctx = ctx;
 })();
