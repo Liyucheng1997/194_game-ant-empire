@@ -8,8 +8,9 @@ desktop.ini
 .idea/
 *.swp
 
-# Node (project uses none, kept for safety)
+# 依赖与烘焙缓存（dist/ 需要提交，保证克隆后可直接双击运行）
 node_modules/
+.bake/
 
 # Claude Code local-only settings
 .claude/settings.local.json

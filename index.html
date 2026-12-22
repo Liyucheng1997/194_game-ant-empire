@@ -1,108 +1,17 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>蚂蚁帝国 · Ant Empire</title>
-  <meta name="description" content="蚂蚁农场横截面视角的蚁群经营生存游戏：挖掘巢穴、繁育工蚁与兵蚁、熬过四季与红蚁突袭。" />
-  <link rel="stylesheet" href="css/style.css" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="第三人称蚁群冒险与经营：在一片微观森林里带领蚂蚁觅食、筑巢、狩猎巨兽。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23171109'/%3E%3Cg fill='%23ffb84d'%3E%3Ccircle cx='16' cy='8' r='3'/%3E%3Cellipse cx='16' cy='14.5' rx='2.3' ry='3.3'/%3E%3Cellipse cx='16' cy='23' rx='4' ry='5'/%3E%3C/g%3E%3C/svg%3E">
+<title>蚂蚁帝国 · 微观纪元</title>
+<style>html,body{margin:0;height:100%;background:#0b0a07;overflow:hidden}</style>
 </head>
 <body>
-  <div id="app">
-    <canvas id="game"></canvas>
-
-    <!-- ================= HUD ================= -->
-    <div id="hud" class="hidden">
-      <div id="topbar">
-        <div class="res-group">
-          <div class="res" id="r-food" data-tip="食物 / 储存上限。每天黎明按蚁群规模消耗。"><i data-icon="food"></i><b>0</b><small>/0</small></div>
-          <div class="res" id="r-amber" data-tip="琥珀：挖掘琥珀矿、击败强敌获得。用于大型兵蚁与重抽进化。"><i data-icon="amber"></i><b>0</b></div>
-          <div class="res" id="r-workers" data-tip="工蚁：觅食、挖掘、哺育幼虫。"><i data-icon="worker"></i><b>0</b></div>
-          <div class="res" id="r-soldiers" data-tip="兵力 / 上限（大型兵蚁占 2）。扩建兵营提高上限。"><i data-icon="soldier"></i><b>0</b><small>/0</small></div>
-          <div class="res" id="r-brood" data-tip="卵 / 幼虫 / 蛹。饥饿的幼虫需要保姆蚁喂食。"><i data-icon="egg"></i><b>0</b><small></small></div>
-          <div class="res" id="r-upkeep" data-tip="预计明日黎明的食物消耗。"><i data-icon="upkeep"></i><b>0</b></div>
-        </div>
-        <div class="clock" data-tip="一天约 2.5 分钟。熬到第 17 天（第二年春天）即可获胜。">
-          <canvas id="dial" width="88" height="88"></canvas>
-          <div class="clock-text"><b id="c-day">第 1 天</b><small id="c-season">春 · 白昼</small></div>
-          <span id="c-weather"></span>
-        </div>
-        <div class="speed">
-          <button data-speed="0" data-tip="暂停（空格）"><i data-icon="pause"></i></button>
-          <button data-speed="1" data-tip="正常速度"><i data-icon="play"></i></button>
-          <button data-speed="2" data-tip="2 倍速（+ / -）"><i data-icon="fast"></i></button>
-          <button data-speed="3" data-tip="3 倍速"><i data-icon="faster"></i></button>
-          <button id="btn-menu" data-tip="菜单（Esc）"><i data-icon="menu"></i></button>
-        </div>
-      </div>
-
-      <div id="left">
-        <div id="objective" class="panel">
-          <div class="obj-head"><span>帝国目标</span><em id="obj-count"></em></div>
-          <div id="obj-text"></div>
-          <div class="bar"><div id="obj-bar"></div></div>
-          <div id="obj-hint"></div>
-        </div>
-        <div id="feed"></div>
-      </div>
-
-      <div id="queenpanel" class="panel">
-        <div class="qp-head">
-          <i data-icon="crown"></i><span>蚁后</span>
-          <div class="bar hp"><div id="queen-hp"></div></div>
-        </div>
-        <div class="breed">
-          <button class="breed-btn" data-caste="worker"><i data-icon="worker"></i><span>工蚁</span><em>4</em></button>
-          <button class="breed-btn" data-caste="soldier"><i data-icon="soldier"></i><span>兵蚁</span><em>9</em></button>
-          <button class="breed-btn" data-caste="major"><i data-icon="major"></i><span>大型兵蚁</span><em>16</em></button>
-        </div>
-        <div class="queue-row"><div id="queue"></div><label class="auto" data-tip="队列为空且食物充足时自动产工蚁"><input type="checkbox" id="auto-breed" checked /><span>自动工蚁</span></label></div>
-        <div class="roles-head">工蚁职责分配</div>
-        <div id="roles"></div>
-      </div>
-
-      <div id="toolbar" class="panel"></div>
-      <div id="minimap-wrap" class="panel"><canvas id="minimap"></canvas><div class="mm-hint">点击跳转 · H 回巢</div></div>
-      <div id="inspect" class="panel hidden"></div>
-      <div id="banner"><div class="b-title"></div><div class="b-sub"></div></div>
-    </div>
-    <div id="tooltip" class="hidden"></div>
-
-    <!-- ================= 主菜单 ================= -->
-    <div id="menu" class="screen">
-      <div class="menu-inner">
-        <div class="logo">
-          <div class="logo-cn">蚂蚁帝国</div>
-          <div class="logo-en">ANT&nbsp;EMPIRE</div>
-          <div class="logo-tag">地 下 王 朝 · 四 季 生 存</div>
-        </div>
-        <div class="menu-buttons">
-          <button id="m-continue" class="mbtn hidden"><span>继续帝国</span><small id="m-continue-meta"></small></button>
-          <button id="m-new" class="mbtn primary"><span>新的帝国</span></button>
-          <button id="m-help" class="mbtn"><span>玩法指南</span></button>
-          <button id="m-settings" class="mbtn"><span>设置</span></button>
-        </div>
-        <div class="menu-foot">v<span id="ver"></span> · 纯代码程序化生成 · 离线可玩</div>
-      </div>
-    </div>
-
-    <!-- ================= 弹窗 ================= -->
-    <div id="modal" class="modal hidden"><div class="modal-card" id="modal-card"></div></div>
-  </div>
-
-  <script src="js/util.js"></script>
-  <script src="js/input.js"></script>
-  <script src="js/audio.js"></script>
-  <script src="js/world.js"></script>
-  <script src="js/models.js"></script>
-  <script src="js/render.js"></script>
-  <script src="js/fx.js"></script>
-  <script src="js/sim.js"></script>
-  <script src="js/content.js"></script>
-  <script src="js/director.js"></script>
-  <script src="js/save.js"></script>
-  <script src="js/game.js"></script>
-  <script src="js/ui.js"></script>
-  <script src="js/main.js"></script>
+<canvas id="gl"></canvas>
+<div id="ui"></div>
+<script src="dist/models.js"></script>
+<script src="dist/ant-empire.js"></script>
 </body>
 </html>
